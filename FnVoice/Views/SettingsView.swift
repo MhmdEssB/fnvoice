@@ -5,7 +5,6 @@ struct SettingsView: View {
     @ObservedObject private var settings = AppSettings.shared
     @ObservedObject private var catalog = ModelCatalog.shared
     @ObservedObject private var vocabulary = VocabularyService.shared
-    @ObservedObject private var local = LocalTranscriber.shared
 
     @State private var apiKeyInput: String = ""
     @State private var isValidating: Bool = false
@@ -24,9 +23,220 @@ struct SettingsView: View {
             ScrollView(showsIndicators: false) {
                 VStack(spacing: 20) {
                     
-                    // MARK: - API Configuration Section
-                    SettingsSection(title: tr("OPENROUTER KEY", "CLÉ OPENROUTER"), icon: "key.fill") {
+                    // MARK: - Model Section
+                    SettingsSection(title: tr("TRANSCRIPTION MODEL", "MODÈLE DE TRANSCRIPTION"), icon: "cpu") {
                         VStack(alignment: .leading, spacing: 12) {
+                            HStack(spacing: 10) {
+                                Picker("", selection: $settings.modelID) {
+                                    if let missing = missingSelection {
+                                        Text(missing.name).tag(missing.id)
+                                    }
+                                    Section(tr("On this Mac (nothing is sent)", "Sur ce Mac (rien n'est envoyé)")) {
+                                        Text(ModelCatalog.localModel.name).tag(ModelCatalog.localModel.id)
+                                    }
+                                    Section(tr("Online, zero-retention compatible", "En ligne, compatibles zéro rétention")) {
+                                        ForEach(catalog.compatibleModels) { model in
+                                            Text(model.name).tag(model.id)
+                                        }
+                                    }
+                                    if !catalog.incompatibleModels.isEmpty {
+                                        Section(tr("Incompatible with zero retention", "Incompatibles avec la zéro rétention")) {
+                                            ForEach(catalog.incompatibleModels) { model in
+                                                Text("\(model.name)  (incompatible)").tag(model.id)
+                                            }
+                                        }
+                                    }
+                                }
+                                .labelsHidden()
+                                .frame(maxWidth: .infinity)
+
+                                Button {
+                                    Task { await catalog.refresh() }
+                                } label: {
+                                    if catalog.isLoading {
+                                        ProgressView().controlSize(.small).scaleEffect(0.6)
+                                            .frame(width: 14, height: 14)
+                                    } else {
+                                        Image(systemName: "arrow.clockwise")
+                                            .font(.system(size: 11, weight: .medium))
+                                            .frame(width: 14, height: 14)
+                                    }
+                                }
+                                .buttonStyle(RefinedButtonStyle(isPrimary: false))
+                                .disabled(catalog.isLoading)
+                                .help(tr("Refresh the model list", "Mettre à jour la liste des modèles"))
+                            }
+
+                            HStack(spacing: 8) {
+                                Text(selectedModel?.priceLabel ?? tr("Price unknown", "Tarif inconnu"))
+                                    .font(.system(size: 10, weight: .bold))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(Color.primary.opacity(0.05))
+                                    .cornerRadius(4)
+
+                                if settings.modelID == Constants.defaultModel {
+                                    Text(tr("Recommended", "Recommandé"))
+                                        .font(.system(size: 10, weight: .bold))
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(accentColor.opacity(0.15))
+                                        .foregroundColor(accentColor)
+                                        .cornerRadius(4)
+                                }
+
+                                Spacer()
+                            }
+
+                            zdrBadge
+
+                            if let summary = selectedModel?.summary, !summary.isEmpty {
+                                Text(summary)
+                                    .font(.system(size: 11))
+                                    .lineSpacing(2)
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(3)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+
+                            if catalog.loadFailed {
+                                Text(tr("Model list not refreshed. Check your connection.", "Liste des modèles non mise à jour : vérifie ta connexion."))
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.orange)
+                            }
+
+                            Divider().opacity(0.5)
+
+                            HStack {
+                                Text(tr("Spoken language", "Langue parlée"))
+                                    .font(.system(size: 12))
+                                Spacer()
+                                Picker("", selection: $settings.language) {
+                                    ForEach(settings.availableLanguages, id: \.code) { language in
+                                        Text(language.name).tag(language.code)
+                                    }
+                                }
+                                .labelsHidden()
+                                .frame(width: 190)
+                            }
+
+                            if Constants.isLocal(settings.modelID) {
+                                Text(tr("TinyASR transcribes one language at a time: pick the one you speak. Other languages need an online model.",
+                                        "TinyASR transcrit une langue à la fois : choisis celle que tu parles. Les autres langues demandent un modèle en ligne."))
+                                    .font(.system(size: 10))
+                                    .foregroundColor(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+
+                            if !settings.usesLocalModel {
+                                HStack(alignment: .top, spacing: 8) {
+                                    Image(systemName: "lock.shield.fill")
+                                        .font(.system(size: 12))
+                                        .foregroundColor(.green)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(tr("Zero data retention: always on", "Zéro rétention des données : toujours active"))
+                                            .font(.system(size: 12))
+                                        Text(tr("Applies to everything sent over the Internet: online transcription and proofreading only use providers that keep neither your voice nor your text. Models that cannot meet this are listed as incompatible.", "Pour tout ce qui passe par Internet : la transcription en ligne et la relecture ne passent que par des fournisseurs qui n'enregistrent ni ta voix ni ton texte. Les modèles qui ne peuvent pas s'y plier sont marqués comme incompatibles."))
+                                            .font(.system(size: 10))
+                                            .foregroundColor(.secondary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // MARK: - Vocabulary Section
+                    SettingsSection(title: tr("VOCABULARY", "VOCABULAIRE"), icon: "character.book.closed") {
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(tr("\(vocabulary.terms.count) known terms", "\(vocabulary.terms.count) termes connus"))
+                                        .font(.system(size: 12, weight: .semibold))
+                                    Text(tr("\(vocabulary.personalTermCount) learned or added by you, \(vocabulary.replacements.count) automatic corrections", "\(vocabulary.personalTermCount) appris ou ajoutés par toi, \(vocabulary.replacements.count) corrections automatiques"))
+                                        .font(.system(size: 11))
+                                        .foregroundColor(.secondary)
+                                }
+                                Spacer()
+                                Button(tr("Manage...", "Gérer...")) {
+                                    WindowManager.shared.showVocabulary()
+                                }
+                                .buttonStyle(RefinedButtonStyle(isPrimary: false))
+                            }
+
+                            Toggle(isOn: $settings.autoLearn) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(tr("Learn my terms automatically", "Apprendre mes termes automatiquement"))
+                                        .font(.system(size: 12))
+                                    Text(tr("An acronym or technical word dictated twice is added to the vocabulary.", "Un acronyme ou un mot technique dicté deux fois est ajouté au vocabulaire."))
+                                        .font(.system(size: 10))
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+
+                            Toggle(isOn: $settings.smartCorrection) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(tr("Also review online with my vocabulary", "Relire aussi en ligne avec mon vocabulaire"))
+                                        .font(.system(size: 12))
+                                    Text(tr("Paid, through OpenRouter: a small model rereads each dictation, about 1 second longer. Without it, your vocabulary already acts on this Mac.", "Payant, par OpenRouter : un petit modèle relit chaque dictée, environ 1 seconde de plus. Sans cela, ton vocabulaire agit déjà sur ce Mac."))
+                                        .font(.system(size: 10))
+                                        .foregroundColor(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+
+                            if settings.smartCorrection {
+                                correctionModelPicker
+                            }
+                        }
+                    }
+
+                    // MARK: - Meetings Section
+                    SettingsSection(title: tr("MEETINGS", "RÉUNIONS"), icon: "person.2.wave.2") {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Toggle(isOn: $settings.meetingSummary) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(tr("Add a summary at the top of the file", "Ajouter un résumé en tête du fichier"))
+                                        .font(.system(size: 12))
+                                    Text(tr("Paid, through OpenRouter: summary, decisions and actions written from the transcript.", "Payant, par OpenRouter : résumé, décisions et actions rédigés à partir de la transcription."))
+                                        .font(.system(size: 10))
+                                        .foregroundColor(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+
+                            Divider().opacity(0.5)
+
+                            HStack(spacing: 12) {
+                                Text(tr("Transcripts are saved in Documents › FnVoice Meetings.", "Les transcriptions sont enregistrées dans Documents › FnVoice Meetings."))
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+
+                                Spacer()
+
+                                Button(tr("Open folder", "Ouvrir le dossier")) {
+                                    MeetingRecorder.shared.openFolder()
+                                }
+                                .buttonStyle(RefinedButtonStyle(isPrimary: false))
+                            }
+                        }
+                    }
+
+                    // MARK: - API Configuration Section
+                    SettingsSection(title: tr("OPENROUTER KEY (OPTIONAL)", "CLÉ OPENROUTER (FACULTATIVE)"), icon: "key.fill") {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text(tr("Only needed for an online model, the online review or meeting summaries.", "Utile seulement pour un modèle en ligne, la relecture ou le résumé des réunions."))
+                                .font(.system(size: 11))
+                                .foregroundColor(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+
                             HStack(spacing: 10) {
                                 SecureField("sk-or-...", text: $apiKeyInput)
                                     .textFieldStyle(RefinedTextFieldStyle())
@@ -72,225 +282,13 @@ struct SettingsView: View {
                         }
                     }
                     
-                    // MARK: - Model Section
-                    SettingsSection(title: tr("TRANSCRIPTION MODEL", "MODÈLE DE TRANSCRIPTION"), icon: "cpu") {
-                        VStack(alignment: .leading, spacing: 12) {
-                            HStack(spacing: 10) {
-                                Picker("", selection: $settings.modelID) {
-                                    if let missing = missingSelection {
-                                        Text(missing.name).tag(missing.id)
-                                    }
-                                    Section(tr("On this Mac (nothing is sent)", "Sur ce Mac (rien n'est envoyé)")) {
-                                        Text(ModelCatalog.localModel.name).tag(ModelCatalog.localModel.id)
-                                    }
-                                    Section(tr("Online, zero-retention compatible", "En ligne, compatibles zéro rétention")) {
-                                        ForEach(catalog.compatibleModels) { model in
-                                            Text(model.name).tag(model.id)
-                                        }
-                                    }
-                                    if !catalog.incompatibleModels.isEmpty {
-                                        Section(tr("Incompatible with zero retention", "Incompatibles avec la zéro rétention")) {
-                                            ForEach(catalog.incompatibleModels) { model in
-                                                Text("\(model.name)  (incompatible)").tag(model.id)
-                                            }
-                                        }
-                                    }
-                                }
-                                .labelsHidden()
-                                .frame(maxWidth: .infinity)
-                                .onChange(of: settings.modelID) { _, newValue in
-                                    if Constants.isLocal(newValue) { local.warmUp() }
-                                }
-
-                                Button {
-                                    Task { await catalog.refresh() }
-                                } label: {
-                                    if catalog.isLoading {
-                                        ProgressView().controlSize(.small).scaleEffect(0.6)
-                                            .frame(width: 14, height: 14)
-                                    } else {
-                                        Image(systemName: "arrow.clockwise")
-                                            .font(.system(size: 11, weight: .medium))
-                                            .frame(width: 14, height: 14)
-                                    }
-                                }
-                                .buttonStyle(RefinedButtonStyle(isPrimary: false))
-                                .disabled(catalog.isLoading)
-                                .help(tr("Refresh the model list", "Mettre à jour la liste des modèles"))
-                            }
-
-                            HStack(spacing: 8) {
-                                Text(selectedModel?.priceLabel ?? tr("Price unknown", "Tarif inconnu"))
-                                    .font(.system(size: 10, weight: .bold))
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .background(Color.primary.opacity(0.05))
-                                    .cornerRadius(4)
-
-                                if settings.modelID == Constants.defaultModel {
-                                    Text(tr("Recommended", "Recommandé"))
-                                        .font(.system(size: 10, weight: .bold))
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 4)
-                                        .background(accentColor.opacity(0.15))
-                                        .foregroundColor(accentColor)
-                                        .cornerRadius(4)
-                                }
-
-                                Spacer()
-
-                                Text(tr("\(catalog.models.count) models", "\(catalog.models.count) modèles"))
-                                    .font(.system(size: 11))
-                                    .foregroundColor(.secondary)
-                            }
-
-                            zdrBadge
-
-                            if let summary = selectedModel?.summary, !summary.isEmpty {
-                                Text(summary)
-                                    .font(.system(size: 11))
-                                    .lineSpacing(2)
-                                    .foregroundColor(.secondary)
-                                    .lineLimit(3)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-
-                            if catalog.loadFailed {
-                                Text(tr("Model list not refreshed. Check your connection.", "Liste des modèles non mise à jour : vérifie ta connexion."))
-                                    .font(.system(size: 11))
-                                    .foregroundColor(.orange)
-                            }
-
-                            Divider().opacity(0.5)
-
-                            HStack {
-                                Text(tr("Spoken language", "Langue parlée"))
-                                    .font(.system(size: 12))
-                                Spacer()
-                                Picker("", selection: $settings.language) {
-                                    ForEach(AppSettings.languages, id: \.code) { language in
-                                        Text(language.name).tag(language.code)
-                                    }
-                                }
-                                .labelsHidden()
-                                .frame(width: 190)
-                                .disabled(Constants.isLocal(settings.modelID))
-                            }
-
-                            if Constants.isLocal(settings.modelID) {
-                                Text(tr("Parakeet detects the spoken language on its own among 25 European languages (English, French, Spanish, German, Italian…), even when you mix them. Other languages need an online model.",
-                                        "Parakeet reconnaît seul la langue parlée parmi 25 langues européennes (français, anglais, espagnol, allemand, italien…), même quand tu mélanges. Les autres langues demandent un modèle en ligne."))
-                                    .font(.system(size: 10))
-                                    .foregroundColor(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-
-                            HStack(alignment: .top, spacing: 8) {
-                                Image(systemName: "lock.shield.fill")
-                                    .font(.system(size: 12))
-                                    .foregroundColor(.green)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(tr("Zero data retention: always on", "Zéro rétention des données : toujours active"))
-                                        .font(.system(size: 12))
-                                    Text(tr("Applies to everything sent over the Internet: online transcription and proofreading only use providers that keep neither your voice nor your text. Models that cannot meet this are listed as incompatible.", "Pour tout ce qui passe par Internet : la transcription en ligne et la relecture ne passent que par des fournisseurs qui n'enregistrent ni ta voix ni ton texte. Les modèles qui ne peuvent pas s'y plier sont marqués comme incompatibles."))
-                                        .font(.system(size: 10))
-                                        .foregroundColor(.secondary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                            }
-                        }
-                    }
-
-                    // MARK: - Vocabulary Section
-                    SettingsSection(title: tr("VOCABULARY", "VOCABULAIRE"), icon: "character.book.closed") {
-                        VStack(alignment: .leading, spacing: 12) {
-                            HStack(spacing: 12) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(tr("\(vocabulary.terms.count) known terms", "\(vocabulary.terms.count) termes connus"))
-                                        .font(.system(size: 12, weight: .semibold))
-                                    Text(tr("\(vocabulary.personalTermCount) learned or added by you, \(vocabulary.replacements.count) automatic corrections", "\(vocabulary.personalTermCount) appris ou ajoutés par toi, \(vocabulary.replacements.count) corrections automatiques"))
-                                        .font(.system(size: 11))
-                                        .foregroundColor(.secondary)
-                                }
-                                Spacer()
-                                Button(tr("Manage...", "Gérer...")) {
-                                    WindowManager.shared.showVocabulary()
-                                }
-                                .buttonStyle(RefinedButtonStyle(isPrimary: false))
-                            }
-
-                            Toggle(isOn: $settings.autoLearn) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(tr("Learn my terms automatically", "Apprendre mes termes automatiquement"))
-                                        .font(.system(size: 12))
-                                    Text(tr("An acronym or technical word dictated twice is added to the vocabulary.", "Un acronyme ou un mot technique dicté deux fois est ajouté au vocabulaire."))
-                                        .font(.system(size: 10))
-                                        .foregroundColor(.secondary)
-                                }
-                            }
-                            .toggleStyle(.switch)
-                            .controlSize(.small)
-
-                            Toggle(isOn: $settings.smartCorrection) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(tr("Correct transcripts with my vocabulary", "Corriger les transcriptions avec mon vocabulaire"))
-                                        .font(.system(size: 12))
-                                    Text(tr("A small model rereads each dictation and restores the exact spelling of your terms (acronyms, names and jargon). About 1 second longer.", "Un petit modèle relit chaque dictée et remet l'orthographe exacte de tes termes (acronymes, noms et jargon). Environ 1 seconde de plus."))
-                                        .font(.system(size: 10))
-                                        .foregroundColor(.secondary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                            }
-                            .toggleStyle(.switch)
-                            .controlSize(.small)
-
-                            if settings.smartCorrection {
-                                correctionModelPicker
-                            }
-                        }
-                    }
-
-                    // MARK: - Meetings Section
-                    SettingsSection(title: tr("MEETINGS", "RÉUNIONS"), icon: "person.2.wave.2") {
-                        VStack(alignment: .leading, spacing: 12) {
-                            Toggle(isOn: $settings.meetingSummary) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(tr("Add a summary at the top of the file", "Ajouter un résumé en tête du fichier"))
-                                        .font(.system(size: 12))
-                                    Text(tr("Summary, decisions and actions, written from the transcript.", "Résumé, décisions et actions, rédigés à partir de la transcription."))
-                                        .font(.system(size: 10))
-                                        .foregroundColor(.secondary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                            }
-                            .toggleStyle(.switch)
-                            .controlSize(.small)
-
-                            Divider().opacity(0.5)
-
-                            HStack(spacing: 12) {
-                                Text(tr("Transcripts are saved in Documents › FnVoice Meetings.", "Les transcriptions sont enregistrées dans Documents › FnVoice Meetings."))
-                                    .font(.system(size: 11))
-                                    .foregroundColor(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-
-                                Spacer()
-
-                                Button(tr("Open folder", "Ouvrir le dossier")) {
-                                    MeetingRecorder.shared.openFolder()
-                                }
-                                .buttonStyle(RefinedButtonStyle(isPrimary: false))
-                            }
-                        }
-                    }
-
                     // MARK: - Usage Section
                     SettingsSection(title: tr("USAGE", "UTILISATION"), icon: "command") {
                         VStack(alignment: .leading, spacing: 14) {
                             HStack(spacing: 16) {
-                                ShortcutKeyView(label: "Fn", subLabel: "Maintenir")
+                                ShortcutKeyView(label: "Fn", subLabel: tr("Hold", "Maintenir"))
 
-                                Text(tr("Hold the Fn key and speak. Release to transcribe and paste the text.", "Maintenez la touche Fn enfoncée pour parler. Relâchez pour transcrire et coller le texte."))
+                                Text(tr("Hold the Fn key and speak. With TinyASR, the text appears live. Release to paste it.", "Maintiens la touche Fn enfoncée pour parler. Avec TinyASR, le texte s'affiche en direct. Relâche pour le coller."))
                                     .font(.system(size: 12))
                                     .lineSpacing(3)
                                     .foregroundColor(.secondary)
@@ -317,7 +315,7 @@ struct SettingsView: View {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text("FnVoice for macOS")
                                     .font(.system(size: 12, weight: .semibold))
-                                Text(tr("Version \(Constants.appVersion), transcription through OpenRouter", "Version \(Constants.appVersion), transcription via OpenRouter"))
+                                Text("Version \(Constants.appVersion), " + (settings.usesLocalModel ? tr("transcription on this Mac", "transcription sur ce Mac") : tr("transcription through OpenRouter", "transcription via OpenRouter")))
                                     .font(.system(size: 11))
                                     .foregroundColor(.secondary)
                             }
@@ -394,7 +392,7 @@ struct SettingsView: View {
         VStack(spacing: 0) {
             Divider().opacity(0.5)
             HStack {
-                Text(tr("FnVoice transcribes on this Mac (Parakeet v3) or online through OpenRouter, your choice.", "FnVoice transcrit sur ce Mac (Parakeet v3) ou en ligne via OpenRouter, au choix."))
+                Text(tr("FnVoice transcribes on this Mac (TinyASR) or online through OpenRouter, your choice.", "FnVoice transcrit sur ce Mac (TinyASR) ou en ligne via OpenRouter, au choix."))
                     .font(.system(size: 10))
                     .foregroundColor(.secondary.opacity(0.7))
                 
@@ -460,7 +458,8 @@ struct SettingsView: View {
                 }
             }
             .labelsHidden()
-            .fixedSize()
+            // Width of the window, never that of the longest row: otherwise the whole panel overflows.
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             if let model = selectedCorrection {
                 HStack(spacing: 6) {
@@ -509,55 +508,11 @@ struct SettingsView: View {
     @ViewBuilder
     private var zdrBadge: some View {
         if Constants.isLocal(settings.modelID) {
-            localStatusBadge
+            Label(tr("Your voice never leaves this Mac", "Ta voix ne quitte pas ce Mac"), systemImage: "lock.shield.fill")
+                .font(.system(size: 11))
+                .foregroundColor(.secondary)
         } else {
             onlineZDRBadge
-        }
-    }
-
-    /// Local model state: download, loading, ready or error.
-    @ViewBuilder
-    private var localStatusBadge: some View {
-        switch local.status {
-        case .ready:
-            Label(tr("Ready, on this Mac: your voice never leaves the computer", "Prêt, sur ce Mac : ta voix ne quitte jamais l'ordinateur"), systemImage: "lock.shield.fill")
-                .font(.system(size: 11))
-                .foregroundColor(.green)
-        case .loading:
-            HStack(spacing: 6) {
-                ProgressView().controlSize(.small).scaleEffect(0.6).frame(width: 14, height: 14)
-                Text(tr("Loading the model on the Neural Engine…", "Chargement du modèle sur le Neural Engine…"))
-                    .font(.system(size: 11))
-                    .foregroundColor(.secondary)
-            }
-        case .downloading(let fraction):
-            VStack(alignment: .leading, spacing: 4) {
-                Text(tr("One-time model download (\(LocalTranscriber.downloadSizeLabel)): \(Int(fraction * 100))%",
-                        "Téléchargement unique du modèle (\(LocalTranscriber.downloadSizeLabel)) : \(Int(fraction * 100)) %"))
-                    .font(.system(size: 11))
-                    .foregroundColor(.secondary)
-                ProgressView(value: fraction)
-                    .controlSize(.small)
-            }
-        case .notDownloaded:
-            HStack(spacing: 8) {
-                Label(tr("Model to download once (\(LocalTranscriber.downloadSizeLabel))", "Modèle à télécharger une seule fois (\(LocalTranscriber.downloadSizeLabel))"), systemImage: "arrow.down.circle")
-                    .font(.system(size: 11))
-                    .foregroundColor(.secondary)
-                Spacer()
-                Button(tr("Download", "Télécharger")) { local.warmUp() }
-                    .buttonStyle(RefinedButtonStyle(isPrimary: true))
-            }
-        case .failed(let reason):
-            HStack(alignment: .top, spacing: 8) {
-                Label(tr("Local model unavailable: \(reason)", "Modèle local indisponible : \(reason)"), systemImage: "exclamationmark.triangle.fill")
-                    .font(.system(size: 11))
-                    .foregroundColor(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer()
-                Button(tr("Retry", "Réessayer")) { local.warmUp() }
-                    .buttonStyle(RefinedButtonStyle(isPrimary: false))
-            }
         }
     }
 

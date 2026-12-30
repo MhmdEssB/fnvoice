@@ -5,61 +5,42 @@ final class TextInjector {
     static let shared = TextInjector()
     private init() {}
 
-    /// The app that had focus when the recording started
-    private var targetApp: NSRunningApplication?
-
-    /// Captures the current frontmost app (call at the start of recording)
-    func captureTargetApp() {
-        targetApp = NSWorkspace.shared.frontmostApplication
-    }
-
-    /// Pastes the text at the cursor position.
+    /// Pastes the text into `target` at the cursor, and returns once the clipboard is restored.
     /// Without the Accessibility permission, the text stays on the clipboard and the function returns false.
-    @discardableResult
-    func inject(text: String) -> Bool {
+    @MainActor
+    func inject(text: String, into target: NSRunningApplication?) async -> Bool {
+        let pasteboard = NSPasteboard.general
         guard Self.hasAccessibilityPermission() else {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(text, forType: .string)
-            targetApp = nil
+            pasteboard.clearContents()
+            pasteboard.setString(text, forType: .string)
             Self.requestAccessibilityPermission()
             return false
         }
 
         // Save the current clipboard content
-        let pasteboard = NSPasteboard.general
         let previousContents = pasteboard.string(forType: .string)
 
         // Put the transcribed text on the clipboard
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
+        let ours = pasteboard.changeCount
 
-        // Make sure the target app has focus
-        if let app = targetApp {
-            app.activate(options: [.activateIgnoringOtherApps])
-        }
+        // Make sure the target app has focus, and give it time to become active
+        target?.activate()
+        try? await Task.sleep(for: .milliseconds(250))
+        paste(into: target)
+        try? await Task.sleep(for: .milliseconds(400))
 
-        // Delay to make sure the app is really active
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-            self.pasteViaCGEvent()
-
-            // Restore the clipboard after a delay
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                if let previous = previousContents {
-                    pasteboard.clearContents()
-                    pasteboard.setString(previous, forType: .string)
-                }
-                self.targetApp = nil
-            }
+        // If something else was copied in the meantime, leave it alone
+        if let previousContents, pasteboard.changeCount == ours {
+            pasteboard.clearContents()
+            pasteboard.setString(previousContents, forType: .string)
         }
         return true
     }
 
-    private func pasteViaCGEvent() {
+    private func paste(into target: NSRunningApplication?) {
         // CGEvent does not work well on recent macOS, use AppleScript
-        pasteViaAppleScript()
-    }
-
-    private func pasteViaAppleScript() {
         let script = """
         tell application "System Events"
             keystroke "v" using command down
@@ -73,16 +54,16 @@ final class TextInjector {
 
         if error != nil {
             // Fallback: direct key strokes (does not depend on the Automation permission)
-            pasteViaKeyEvents()
+            pasteViaKeyEvents(into: target)
         }
     }
 
-    private func pasteViaKeyEvents() {
+    private func pasteViaKeyEvents(into target: NSRunningApplication?) {
         let source = CGEventSource(stateID: .combinedSessionState)
         let keyV = CGKeyCode(kVK_ANSI_V)
         guard let down = CGEvent(keyboardEventSource: source, virtualKey: keyV, keyDown: true),
               let up = CGEvent(keyboardEventSource: source, virtualKey: keyV, keyDown: false) else {
-            pasteViaMenuClick()
+            pasteViaMenuClick(into: target)
             return
         }
         down.flags = .maskCommand
@@ -91,8 +72,8 @@ final class TextInjector {
         up.post(tap: .cghidEventTap)
     }
 
-    private func pasteViaMenuClick() {
-        guard let appName = targetApp?.localizedName else { return }
+    private func pasteViaMenuClick(into target: NSRunningApplication?) {
+        guard let appName = target?.localizedName else { return }
 
         let script = """
         tell application "\(appName)"

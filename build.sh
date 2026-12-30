@@ -15,30 +15,21 @@ mkdir -p "$APP/Contents/MacOS"
 SOURCES=()
 while IFS= read -r file; do SOURCES+=("$file"); done < <(find FnVoice -name '*.swift' | sort)
 
-# 1. On-device engine (Parakeet v3 through FluidAudio), built by SwiftPM as a dynamic library.
-#    Apple silicon only: Intel Macs have no Neural Engine.
-(cd LocalASR && swift build -c release --arch arm64)
-LIBDIR="LocalASR/.build/arm64-apple-macosx/release"
-[[ -f "$LIBDIR/libParakeetKit.dylib" ]] || LIBDIR="LocalASR/.build/release"
-INTERFACE="$(find LocalASR/.build -path '*arm64*' -name 'ParakeetKit.swiftinterface' -print -quit)"
-[[ -n "$INTERFACE" ]] || { echo "ParakeetKit interface not found (was LocalASR built?)" >&2; exit 1; }
-# The app imports ParakeetKit through its stable interface: it does not need FluidAudio's modules.
-mkdir -p "$OUT/modules/ParakeetKit.swiftmodule"
-cp "$INTERFACE" "$OUT/modules/ParakeetKit.swiftmodule/arm64-apple-macos.swiftinterface"
+# 1. On-device engine (Telegram's TinyASR): fetched and built once. Apple silicon only.
+[[ -f TinyASR/lib/libtinyasr.a && -f TinyASR/models/tinypar.tpar ]] || bash TinyASR/get-tinyasr.sh
 
 # 2. The app
 xcrun swiftc -O -parse-as-library \
     -target "arm64-apple-macos14.0" -sdk "$SDK" \
-    -I "$OUT/modules" -L "$LIBDIR" -lParakeetKit \
-    -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
+    -I TinyASR/include -L TinyASR/lib \
     "${SOURCES[@]}" -o "$APP/Contents/MacOS/FnVoice"
-mkdir -p "$APP/Contents/Frameworks"
-cp "$LIBDIR/libParakeetKit.dylib" "$APP/Contents/Frameworks/"
-codesign --force --sign - "$APP/Contents/Frameworks/libParakeetKit.dylib"
-rm -rf "$OUT/modules"
+# Drop the debug symbols: they contain the path of the folder the app was built in.
+strip -S -x "$APP/Contents/MacOS/FnVoice"
 
 cp FnVoice/Info.plist "$APP/Contents/Info.plist"
 mkdir -p "$APP/Contents/Resources"
+cp -R TinyASR/models "$APP/Contents/Resources/tinyasr"
+cp TinyASR/LICENSE "$APP/Contents/Resources/tinyasr/LICENSE"
 cp FnVoice/Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 cp -R FnVoice/Resources/en.lproj FnVoice/Resources/fr.lproj "$APP/Contents/Resources/"
 printf 'APPL????' > "$APP/Contents/PkgInfo"

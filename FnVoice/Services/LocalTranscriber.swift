@@ -1,81 +1,45 @@
+import AVFoundation
 import Foundation
-import ParakeetKit
 
-/// Transcription on this Mac with Parakeet v3: tracks the model state for the UI
-/// (download, loading, ready) and passes files to the engine.
-@MainActor
-final class LocalTranscriber: ObservableObject {
+/// Transcribes whole files with TinyASR (meetings), next to live dictation.
+/// Separate engine: a meeting being transcribed does not block dictation.
+/// `@unchecked Sendable`: all the state is protected by `queue`.
+final class LocalTranscriber: @unchecked Sendable {
     static let shared = LocalTranscriber()
 
-    enum Status: Equatable {
-        case notDownloaded
-        case downloading(Double)
-        case loading
-        case ready
-        case failed(String)
-    }
+    /// Only used from `queue`.
+    private let engine = TinyASREngine()
+    private var usage = 0
+    private let queue = DispatchQueue(label: "com.mhmdessb.fnvoice.tinyasr.files", qos: .userInitiated)
 
-    @Published private(set) var status: Status
+    private init() {}
 
-    private var preparing: Task<Void, Error>?
-
-    private init() {
-        status = ParakeetEngine.isDownloaded ? .loading : .notDownloaded
-    }
-
-    var isReady: Bool { status == .ready }
-
-    /// Approximate download size of the model, for display.
-    static var downloadSizeLabel: String { tr("≈ 470 MB", "≈ 470 Mo") }
-
-    /// Downloads (once) then loads the model. Does nothing if it is already ready.
-    func prepare() async throws {
-        if status == .ready { return }
-        if let preparing {
-            do { return try await preparing.value } catch { throw LocalError.unavailable(error.localizedDescription) }
-        }
-
-        let task = Task<Void, Error> { @MainActor in
-            status = ParakeetEngine.isDownloaded ? .loading : .downloading(0)
-            try await ParakeetEngine.shared.prepare { fraction in
-                Task { @MainActor in
-                    let shared = LocalTranscriber.shared
-                    // Once downloaded, FluidAudio compiles the model: show it as loading
-                    if case .downloading = shared.status {
-                        shared.status = fraction >= 1 ? .loading : .downloading(fraction)
-                    }
+    func transcribe(_ url: URL, language: String, terms: [String]) async throws -> String {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async { [self] in
+                continuation.resume(with: Result {
+                    try engine.transcribe(Self.samples(of: url), language: language, terms: terms)
+                })
+                // The model leaves the memory after a minute without a file.
+                usage += 1
+                let seen = usage
+                queue.asyncAfter(deadline: .now() + 60) { [self] in
+                    if usage == seen { engine.unload() }
                 }
             }
-            status = .ready
-        }
-        preparing = task
-        defer { preparing = nil }
-        do {
-            try await task.value
-        } catch {
-            status = .failed(error.localizedDescription)
-            throw LocalError.unavailable(error.localizedDescription)
         }
     }
 
-    /// Prepares the model in the background (at launch, or when it is selected).
-    func warmUp() {
-        Task { try? await prepare() }
-    }
-
-    func transcribe(_ url: URL) async throws -> String {
-        try await prepare()
-        return try await ParakeetEngine.shared.transcribe(fileURL: url)
-    }
-
-    enum LocalError: LocalizedError {
-        case unavailable(String)
-
-        var errorDescription: String? {
-            switch self {
-            case .unavailable(let reason):
-                return tr("Local model unavailable (\(reason)). Check your connection for the first download, or pick an online model in Settings.", "Modèle local indisponible (\(reason)). Vérifie ta connexion pour le premier téléchargement, ou choisis un modèle en ligne dans les préférences.")
-            }
-        }
+    /// Reads a file that is already 16 kHz mono (dictations and meetings).
+    static func samples(of url: URL) throws -> [Float] {
+        let file = try AVAudioFile(forReading: url)
+        let format = file.processingFormat
+        guard file.length > 0 else { return [] }
+        guard format.sampleRate == 16_000,
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(file.length))
+        else { throw TinyASRError(message: tr("Unreadable recording", "Enregistrement illisible")) }
+        try file.read(into: buffer)
+        guard let channel = buffer.floatChannelData?[0] else { return [] }
+        return Array(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
     }
 }

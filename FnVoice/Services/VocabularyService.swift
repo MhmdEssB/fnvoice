@@ -123,6 +123,11 @@ final class VocabularyService: ObservableObject {
         return Array(sorted.prefix(limit).map(\.term))
     }
 
+    /// Names and acronyms given to TinyASR, which then recognises them more readily.
+    func localHints() -> [String] {
+        Array(keyterms(limit: 200).filter { $0.contains(where: \.isUppercase) && $0.count >= 3 }.prefix(40))
+    }
+
     private static func priority(_ source: VocabularyTerm.Source) -> Int {
         switch source {
         case .manual, .correction: return 0
@@ -314,7 +319,7 @@ final class VocabularyService: ObservableObject {
 
     private static let spelledOut = try! NSRegularExpression(pattern: "^(\\p{L}[-.])+\\p{L}\\.?$")
 
-    /// True for an acronym (NASA, EQ-5D) or a word missing from the French and English dictionaries.
+    /// True for an acronym (NASA, MP3) or a word missing from the French and English dictionaries.
     static func looksTechnical(_ word: String) -> Bool {
         guard word.count >= 3, word.count <= 40 else { return false }
         guard word.contains(where: { $0.isLetter }) else { return false }
@@ -377,7 +382,8 @@ final class VocabularyService: ObservableObject {
     /// Called at launch and after each learning; does nothing when there is nothing to sort.
     @MainActor
     func classifyPendingTerms() async {
-        guard !isClassifying, let apiKey = KeychainHelper.shared.getAPIKey() else { return }
+        // Domains only serve the online review: without it, nothing is sent
+        guard AppSettings.shared.smartCorrection, !isClassifying, let apiKey = KeychainHelper.shared.getAPIKey() else { return }
         // After a failure (network, model unavailable), wait 10 min before trying again
         if let failure = lastClassificationFailure, Date().timeIntervalSince(failure) < 600 { return }
         let pending = terms.filter { domain(of: $0) == nil }.map(\.term)

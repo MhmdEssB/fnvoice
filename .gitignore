@@ -30,3 +30,6 @@ Carthage/Build/
 *.swo
 *~
 
+# TinyASR library and models (fetched by TinyASR/get-tinyasr.sh)
+TinyASR/lib/
+TinyASR/models/

@@ -24,6 +24,8 @@ final class MeetingRecorder: ObservableObject {
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var capturesSystemAudio: Bool
     @Published private(set) var warning: String?
+    /// Language spoken in the meeting, the dictation language to begin with. TinyASR does not guess it.
+    @Published var language = AppSettings.shared.language
 
     var canRetry: Bool {
         if case .failed = phase, let dir = pendingDirectory {
@@ -44,6 +46,7 @@ final class MeetingRecorder: ObservableObject {
         var micStart: Date
         var systemStart: Date?
         var systemPeak: Float?
+        var language: String?
     }
 
     static let folder: URL = {
@@ -67,6 +70,7 @@ final class MeetingRecorder: ObservableObject {
         }
         warning = nil
         pendingDirectory = nil
+        language = AppSettings.shared.language
 
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
             phase = .failed(tr("Microphone access denied (System Settings > Privacy > Microphone)",
@@ -141,6 +145,7 @@ final class MeetingRecorder: ObservableObject {
             meta.systemPeak = system.peak
         }
         systemRecorder = nil
+        meta.language = language
         try? saveMeta(meta, in: dir)
         self.meta = nil
         workDirectory = nil
@@ -193,7 +198,7 @@ final class MeetingRecorder: ObservableObject {
         Task {
             do {
                 let url = try await transcribeMeeting(in: dir)
-                try? FileManager.default.removeItem(at: dir)
+                Self.discardAudio(in: dir)
                 pendingDirectory = nil
                 phase = .finished(url)
                 SoundService.shared.playStopSound()
@@ -209,10 +214,26 @@ final class MeetingRecorder: ObservableObject {
         }
     }
 
+    /// The audio of a transcribed meeting goes to the Trash: if the text is bad, it is not lost.
+    private static func discardAudio(in dir: URL) {
+        try? FileManager.default.removeItem(at: dir.appendingPathComponent("mix.wav"))
+        try? FileManager.default.removeItem(at: dir.appendingPathComponent("chunks", isDirectory: true))
+        do {
+            try FileManager.default.trashItem(at: dir, resultingItemURL: nil)
+        } catch {
+            try? FileManager.default.removeItem(at: dir)
+        }
+    }
+
     private func transcribeMeeting(in dir: URL) async throws -> URL {
+        // Fixed for the whole meeting, even if Settings change during the transcription
+        let model = AppSettings.shared.modelID
+        let isLocal = Constants.isLocal(model)
+        let language = isLocal && TinyASREngine.packs[self.language] == nil ? AppSettings.localLanguage : self.language
+        let proofreads = AppSettings.shared.smartCorrection
         // The OpenRouter key is only needed for online models, proofreading and the summary
         let apiKey = KeychainHelper.shared.getAPIKey()
-        if apiKey == nil && !Constants.isLocal(AppSettings.shared.modelID) {
+        if apiKey == nil, !isLocal {
             throw TranscriptionService.TranscriptionError.noAPIKey
         }
         let mic = dir.appendingPathComponent("mic.caf")
@@ -246,14 +267,14 @@ final class MeetingRecorder: ObservableObject {
         // 2. Transcription, several chunks at a time
         // Chunks already transcribed are kept: "Retry" does not pay again for what succeeded
         // One cache per model: switching models before "Retry" does not mix two transcriptions
-        let modelTag = AppSettings.shared.modelID.replacingOccurrences(of: "/", with: "_")
+        let modelTag = model.replacingOccurrences(of: "/", with: "_") + "-" + language
         let cacheURL = dir.appendingPathComponent("texts-\(modelTag).json")
         let cached = (try? JSONDecoder().decode([Int: String].self, from: Data(contentsOf: cacheURL))) ?? [:]
         var texts = cached.filter { index, _ in spoken.contains { $0.offset == index } }
         let transcriptionStep = tr("Transcription", "Transcription")
         phase = .processing(done: texts.count, total: spoken.count, step: transcriptionStep)
         try await forEach(spoken.map(\.offset).filter { texts[$0] == nil }) { index in
-            try await TranscriptionService.shared.transcribeChunk(chunks[index].url)
+            try await TranscriptionService.shared.transcribeChunk(chunks[index].url, model: model, language: language)
         } progress: { index, text in
             texts[index] = text
             try? JSONEncoder().encode(texts).write(to: cacheURL, options: .atomic)
@@ -267,10 +288,10 @@ final class MeetingRecorder: ObservableObject {
         let reviewStep = tr("Review", "Relecture")
         phase = .processing(done: 0, total: toReview.count, step: reviewStep)
         try await forEach(toReview) { index in
-            let local = VocabularyService.shared.applyReplacements(to: texts[index] ?? "")
+            let local = VocabularyCorrector.correctLocally(texts[index] ?? "")
             // The previous chunk (not reviewed yet) tells what the discussion is about
             let previous = (0..<index).reversed().lazy.compactMap { texts[$0] }.first { !$0.isEmpty } ?? ""
-            guard let apiKey else { return local }
+            guard let apiKey, proofreads else { return local }
             return await VocabularyCorrector.correct(local, context: String(previous.suffix(800)), apiKey: apiKey, strictPrivacy: strict, timeout: 60)
         } progress: { index, text in
             texts[index] = text
@@ -293,7 +314,7 @@ final class MeetingRecorder: ObservableObject {
             phase = .processing(done: 1, total: 1, step: summaryStep)
         }
 
-        return try writeTranscript(body: body, summary: summary, start: meta.start, duration: duration)
+        return try writeTranscript(body: body, summary: summary, start: meta.start, duration: duration, modelID: model)
     }
 
     /// Runs `work` on each element, `Constants.meetingConcurrency` at a time.
@@ -347,7 +368,7 @@ final class MeetingRecorder: ObservableObject {
 
     // MARK: - Text file
 
-    private func writeTranscript(body: String, summary: String?, start: Date, duration: Double) throws -> URL {
+    private func writeTranscript(body: String, summary: String?, start: Date, duration: Double, modelID: String) throws -> URL {
         try FileManager.default.createDirectory(at: Self.folder, withIntermediateDirectories: true)
         let base = Self.fileStamp.string(from: start) + " - " + tr("Meeting", "Réunion")
         var url = Self.folder.appendingPathComponent(base + ".txt")
@@ -357,13 +378,13 @@ final class MeetingRecorder: ObservableObject {
             n += 1
         }
 
-        let model = ModelCatalog.shared.model(for: AppSettings.shared.modelID)?.name ?? AppSettings.shared.modelID
+        let name = ModelCatalog.shared.model(for: modelID)?.name ?? modelID
         let date = Self.longDate.string(from: start).uppercased()
         var lines = [
             tr("MEETING OF \(date)", "RÉUNION DU \(date)"),
             tr("Duration: ", "Durée : ") + Self.durationText(duration),
-            tr("Automatic transcription by FnVoice (\(model)), reviewed with your vocabulary. Speakers are not told apart.",
-               "Transcription automatique par FnVoice (\(model)), relue avec ton vocabulaire. Les intervenants ne sont pas distingués."),
+            tr("Automatic transcription by FnVoice with \(name), corrected with your vocabulary. Speakers are not told apart.",
+               "Transcription automatique par FnVoice avec \(name), corrigée avec ton vocabulaire. Les intervenants ne sont pas distingués."),
             ""
         ]
         if let warning { lines += [tr("Note: ", "Remarque : ") + warning, ""] }
@@ -443,6 +464,7 @@ final class MeetingRecorder: ObservableObject {
         guard let latest = dirs.filter({ FileManager.default.fileExists(atPath: $0.appendingPathComponent("mic.caf").path) })
             .sorted(by: { $0.lastPathComponent < $1.lastPathComponent }).last else { return }
         pendingDirectory = latest
+        if let saved = loadMeta(in: latest)?.language { language = saved }
         let date = loadMeta(in: latest)?.start
             ?? (try? FileManager.default.attributesOfItem(atPath: latest.appendingPathComponent("mic.caf").path)[.creationDate] as? Date)
         let label = date.map { Self.longDate.string(from: $0) } ?? latest.lastPathComponent

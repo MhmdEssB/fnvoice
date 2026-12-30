@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 @MainActor
@@ -14,7 +15,19 @@ final class AppState: ObservableObject {
     let audioRecorder = AudioRecorder()
     let keyboardService = KeyboardService()
 
+    private let settings = AppSettings.shared
+    private let live = LiveDictation.shared
+    private var subscriptions: Set<AnyCancellable> = []
     private var pendingAudioURL: URL?
+    /// App to paste into for a dictation made with an online model.
+    private var recordingTarget: NSRunningApplication?
+    /// Latest delivery in progress: the next one waits until it is pasted.
+    private var delivery: Task<Void, Never>?
+    /// Live dictations being reviewed online.
+    private var proofreading = 0
+
+    /// A key is only missing when an online model is selected.
+    var needsAPIKey: Bool { !settings.usesLocalModel && !hasAPIKey }
 
     init() {
         hasAPIKey = KeychainHelper.shared.hasAPIKey
@@ -32,6 +45,14 @@ final class AppState: ObservableObject {
             }
         }
 
+        keyboardService.onFnShortcut = { [weak self] in
+            Task { @MainActor in
+                self?.cancelRecording()
+            }
+        }
+
+        connectLiveDictation()
+
         // Start monitoring the keyboard
         keyboardService.startMonitoring()
 
@@ -41,19 +62,89 @@ final class AppState: ObservableObject {
             TextInjector.requestAccessibilityPermission()
         }
 
-        // Load the local model at launch, so the first dictation is instant
-        if Constants.isLocal(AppSettings.shared.modelID) {
-            LocalTranscriber.shared.warmUp()
-        }
-
-        // Refresh the list of available models
-        Task { await ModelCatalog.shared.refresh() }
         // Sort the learned terms that do not have a domain yet
         Task { await VocabularyService.shared.classifyPendingTerms() }
     }
 
+    // MARK: - Live dictation (TinyASR)
+
+    private func connectLiveDictation() {
+        live.onError = { [weak self] message in
+            self?.lastError = message
+            SoundService.shared.playErrorSound()
+        }
+        live.$phase.removeDuplicates().dropFirst().sink { [weak self] phase in
+            self?.isRecording = phase == .listening
+            self?.isTranscribing = phase == .finishing || (self?.proofreading ?? 0) > 0
+            switch phase {
+            case .listening: LiveBubble.shared.show()
+            case .finishing: SoundService.shared.playStopSound()
+            case .idle: LiveBubble.shared.hide()
+            }
+        }.store(in: &subscriptions)
+        // The start sound means the microphone hears you: go ahead
+        live.$isHearing.removeDuplicates().filter { $0 }.sink { _ in
+            SoundService.shared.playStartSound()
+        }.store(in: &subscriptions)
+        // Model loaded ahead of time, or removed from memory when an online model is selected
+        settings.$modelID.removeDuplicates().filter { $0 != Constants.localModelID }.sink { _ in
+            Task { await ModelCatalog.shared.refresh() }
+        }.store(in: &subscriptions)
+        settings.$modelID.combineLatest(settings.$language).sink { [weak self] model, language in
+            if model != Constants.localModelID {
+                self?.live.unload()
+            } else if TinyASREngine.packs[language] != nil {
+                self?.live.warmUp(language: language)
+            }
+        }.store(in: &subscriptions)
+    }
+
+    private func startLiveDictation() {
+        lastError = nil
+        canRetry = false
+        needsAccessibility = !TextInjector.hasAccessibilityPermission()
+        let target = NSWorkspace.shared.frontmostApplication
+        live.start(language: settings.language, terms: VocabularyService.shared.localHints()) { [weak self] text in
+            self?.deliverLive(text, into: target)
+        }
+    }
+
+    /// Pastes the dictations in the order they were spoken, each into its own app.
+    private func deliverLive(_ text: String, into target: NSRunningApplication?) {
+        let local = VocabularyCorrector.correctLocally(text)
+        let previous = delivery
+        let online = settings.smartCorrection && hasAPIKey
+        if online { proofreading += 1 }
+        delivery = Task {
+            let final = online ? await proofread(local) : local
+            await previous?.value
+            await deliver(final, into: target)
+            if online {
+                proofreading -= 1
+                if live.phase == .idle { isTranscribing = proofreading > 0 }
+            }
+        }
+    }
+
+    /// Fn was part of a keyboard shortcut: forget what was just captured.
+    private func cancelRecording() {
+        if live.phase == .listening { return live.cancel() }
+        guard live.phase == .idle, isRecording else { return }
+        isRecording = false
+        _ = audioRecorder.stopRecording()
+        audioRecorder.cleanup()
+    }
+
+    // MARK: - Recording, then transcription (online models)
+
     private func startRecording() {
-        guard hasAPIKey || Constants.isLocal(AppSettings.shared.modelID) else {
+        // An online transcription still in progress must finish first
+        if settings.usesLocalModel {
+            if !isTranscribing || live.phase == .finishing || proofreading > 0 { startLiveDictation() }
+            return
+        }
+
+        guard hasAPIKey else {
             lastError = tr("Add your OpenRouter key in Settings", "Configure ta clé OpenRouter dans les préférences")
             SoundService.shared.playErrorSound()
             return
@@ -78,10 +169,11 @@ final class AppState: ObservableObject {
         }
 
         // Capture the focused app AFTER (in parallel with the recording)
-        TextInjector.shared.captureTargetApp()
+        recordingTarget = NSWorkspace.shared.frontmostApplication
     }
 
     private func stopRecordingAndTranscribe() {
+        if live.phase != .idle { return live.stop() }
         guard isRecording else { return }
         isRecording = false
 
@@ -104,7 +196,7 @@ final class AppState: ObservableObject {
     /// Retries the transcription of the last recording after an error.
     func retryLastRecording() {
         guard canRetry, !isTranscribing, !isRecording, let url = pendingAudioURL else { return }
-        TextInjector.shared.captureTargetApp()
+        recordingTarget = NSWorkspace.shared.frontmostApplication
         transcribe(url)
     }
 
@@ -117,31 +209,9 @@ final class AppState: ObservableObject {
         Task {
             do {
                 let raw = try await TranscriptionService.shared.transcribe(audioURL: audioURL)
-                let vocabulary = VocabularyService.shared
-                var text = vocabulary.applyReplacements(to: raw)
-                // The vocabulary acts here: transcription models do not accept a word list
-                if let apiKey = KeychainHelper.shared.getAPIKey() {
-                    let recent = HistoryService.shared.entries
-                        .filter { Date().timeIntervalSince($0.date) < 15 * 60 }
-                        .prefix(3).reversed().map(\.text).joined(separator: "\n")
-                    text = await VocabularyCorrector.correct(
-                        text,
-                        context: String(recent.suffix(800)),
-                        apiKey: apiKey,
-                        strictPrivacy: AppSettings.shared.strictPrivacy
-                    )
-                }
-
-                if !text.isEmpty {
-                    HistoryService.shared.add(text)
-                    if !TextInjector.shared.inject(text: text) {
-                        lastError = tr("Text copied. Paste it with Cmd+V. To paste automatically, allow FnVoice under Accessibility.", "Texte copié : colle-le avec Cmd+V. Pour le collage automatique, autorise FnVoice dans Accessibilité.")
-                        needsAccessibility = true
-                    }
-                    if AppSettings.shared.autoLearn {
-                        vocabulary.learn(from: text)
-                    }
-                }
+                let text = await proofread(VocabularyCorrector.correctLocally(raw))
+                await delivery?.value
+                await deliver(text, into: recordingTarget)
                 isTranscribing = false
                 pendingAudioURL = nil
                 audioRecorder.cleanup()
@@ -152,6 +222,33 @@ final class AppState: ObservableObject {
                 canRetry = true
                 SoundService.shared.playErrorSound()
             }
+        }
+    }
+
+    /// Online review with the vocabulary, only when the user turned it on.
+    private func proofread(_ text: String) async -> String {
+        guard settings.smartCorrection, let apiKey = KeychainHelper.shared.getAPIKey() else { return text }
+        let recent = HistoryService.shared.entries
+            .filter { Date().timeIntervalSince($0.date) < 15 * 60 }
+            .prefix(3).reversed().map(\.text).joined(separator: "\n")
+        return await VocabularyCorrector.correct(
+            text,
+            context: String(recent.suffix(800)),
+            apiKey: apiKey,
+            strictPrivacy: settings.strictPrivacy
+        )
+    }
+
+    /// Adds the text to the history and pastes it at the cursor.
+    private func deliver(_ text: String, into target: NSRunningApplication?) async {
+        guard !text.isEmpty else { return }
+        HistoryService.shared.add(text)
+        if !(await TextInjector.shared.inject(text: text, into: target)) {
+            lastError = tr("Text copied. Paste it with Cmd+V. To paste automatically, allow FnVoice under Accessibility.", "Texte copié : colle-le avec Cmd+V. Pour le collage automatique, autorise FnVoice dans Accessibilité.")
+            needsAccessibility = true
+        }
+        if settings.autoLearn {
+            VocabularyService.shared.learn(from: text)
         }
     }
 

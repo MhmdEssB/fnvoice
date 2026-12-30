@@ -1,7 +1,7 @@
 import AVFoundation
 import Foundation
 
-/// Transcription on this Mac (Parakeet v3, the default) or through OpenRouter, depending on the model chosen in Settings.
+/// Transcription of a file on this Mac (TinyASR, the default) or through OpenRouter, depending on the model chosen in Settings.
 final class TranscriptionService {
     static let shared = TranscriptionService()
     private init() {}
@@ -23,9 +23,7 @@ final class TranscriptionService {
             (AppSettings.shared.modelID, AppSettings.shared.language, AppSettings.shared.strictPrivacy)
         }
         // Local model: everything happens on this Mac, whatever the length
-        if Constants.isLocal(model) {
-            return try await LocalTranscriber.shared.transcribe(audioURL)
-        }
+        if let text = try await transcribeLocally(audioURL, model: model, language: language) { return text }
         guard let apiKey = KeychainHelper.shared.getAPIKey() else {
             throw TranscriptionError.noAPIKey
         }
@@ -53,13 +51,10 @@ final class TranscriptionService {
     }
 
     /// Transcribes a meeting chunk that is already cut, with up to 3 attempts on a temporary error.
-    func transcribeChunk(_ url: URL) async throws -> String {
-        let (model, language, strictPrivacy) = await MainActor.run {
-            (AppSettings.shared.modelID, AppSettings.shared.language, AppSettings.shared.strictPrivacy)
-        }
-        if Constants.isLocal(model) {
-            return try await LocalTranscriber.shared.transcribe(url)
-        }
+    /// Model and language are those of the start of the meeting: changing Settings along the way has no effect.
+    func transcribeChunk(_ url: URL, model: String, language: String) async throws -> String {
+        if let text = try await transcribeLocally(url, model: model, language: language) { return text }
+        let strictPrivacy = await MainActor.run { AppSettings.shared.strictPrivacy }
         guard let apiKey = KeychainHelper.shared.getAPIKey() else { throw TranscriptionError.noAPIKey }
         let audio = try Data(contentsOf: url)
         var attempt = 0
@@ -73,6 +68,13 @@ final class TranscriptionService {
                 try await Task.sleep(nanoseconds: UInt64(attempt) * 3_000_000_000)
             }
         }
+    }
+
+    /// nil when an online model is selected.
+    private func transcribeLocally(_ url: URL, model: String, language: String) async throws -> String? {
+        guard Constants.isLocal(model) else { return nil }
+        let hints = await MainActor.run { VocabularyService.shared.localHints() }
+        return try await LocalTranscriber.shared.transcribe(url, language: language, terms: hints)
     }
 
     private static func isTransient(_ error: Error) -> Bool {

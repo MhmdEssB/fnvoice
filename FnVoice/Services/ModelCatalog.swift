@@ -55,8 +55,8 @@ final class ModelCatalog: ObservableObject {
         TranscriptionModel(
             id: Constants.localModelID,
             name: Constants.localModelName,
-            summary: tr("NVIDIA Parakeet TDT 0.6B v3 on the Neural Engine. 25 European languages, including English and French.",
-                        "Parakeet TDT 0.6B v3 de NVIDIA, sur le Neural Engine. 25 langues européennes, dont le français et l'anglais."),
+            summary: tr("Telegram's model. The text appears while you speak, without the Internet.",
+                        "Modèle de Telegram. Le texte s'écrit pendant que tu parles, sans Internet."),
             pricePerHour: 0
         )
     }

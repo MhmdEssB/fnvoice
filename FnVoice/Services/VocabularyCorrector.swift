@@ -11,6 +11,14 @@ import Foundation
 /// 3. a check that rejects any review that changed something other than glossary terms.
 enum VocabularyCorrector {
 
+    /// Correction made on this Mac only: chosen replacements and terms split into pieces.
+    @MainActor
+    static func correctLocally(_ text: String) -> String {
+        let vocabulary = VocabularyService.shared
+        return joinSplitTerms(in: vocabulary.applyReplacements(to: text),
+                              glossary: vocabulary.keyterms(limit: Constants.correctionGlossaryLimit))
+    }
+
     /// Corrects a text. If the model fails or is too slow, the locally corrected version is returned.
     /// `context`: what was said just before (recent dictations, previous meeting chunk), so that the
     /// review knows what the discussion is about. It is never corrected nor returned.
